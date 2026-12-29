@@ -1,0 +1,14 @@
+# What a Mac needs beside the packages of the Windows release, which come at the release's own versions (take.py).
+# pywebview makes the windows, and chroma/mac.py is written for this version of it: change it together with that file.
+pywebview==6.2.1
+pyobjc-core==13.1
+pyobjc-framework-Cocoa==13.1
+pyobjc-framework-Quartz==13.1
+pyobjc-framework-Security==13.1
+pyobjc-framework-UniformTypeIdentifiers==13.1
+pyobjc-framework-WebKit==13.1
+# Who vouches for GitHub's servers, as macOS sees it (chroma/updater.py). A release may bring a version of its own.
+truststore>=0.10.5
+# What makes the app and its disk image
+pyinstaller==6.22.3
+dmgbuild==2.0.0

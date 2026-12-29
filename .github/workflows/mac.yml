@@ -1,0 +1,161 @@
+# The Mac version of every release. When a release is published, its app is taken out of the Windows installer, put
+# together for a Mac, tried, and added to that same release (mac/build.py and mac/publish.py). Installed Macs then find it as
+# Windows copies find theirs. To run it by hand: Actions, Mac version, Run workflow.
+name: Mac version
+run-name: Mac version of ${{ github.event.release.tag_name || inputs.tag || 'the latest release' }}
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The release, such as v0.24.0 (nothing for the latest)
+        type: string
+        default: ""
+      again:
+        description: Make it again, even if the release has its Mac version
+        type: boolean
+        default: false
+      untested:
+        description: Add it even if updating to it, or from it, doesn't work
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-version-${{ github.event.release.tag_name || inputs.tag || 'latest' }}
+  cancel-in-progress: false
+
+# GitHub's token goes only to the steps that ask GitHub something, never to one that runs what others made.
+jobs:
+  release:
+    name: Which release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.which.outputs.tag }}
+      needed: ${{ steps.which.outputs.needed }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - id: which
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          AGAIN: ${{ inputs.again }}
+        run: |
+          tag="${TAG:-$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)}"
+          there=0
+          python3 mac/publish.py "$tag" --there || there=$?
+          case "$there" in
+            0) needed=false ;;
+            3) needed=true ;;
+            *) exit "$there" ;;
+          esac
+          if [ "$AGAIN" = true ]; then needed=true; fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "needed=$needed" >> "$GITHUB_OUTPUT"
+
+  program:
+    name: Install it on Windows
+    needs: release
+    if: needs.release.outputs.needed == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    continue-on-error: true # the next job can unpack the installer by itself (mac/inno.py)
+    steps:
+      - name: Install the release into a folder, as people do
+        timeout-minutes: 10
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          gh release download $env:TAG --repo $env:GITHUB_REPOSITORY --pattern "*.exe" --dir installer
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $setup = (Get-ChildItem installer -Filter *.exe | Select-Object -First 1).FullName
+          $options = "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/DIR=$pwd\program", "/LOG=$pwd\install.log"
+          $installing = Start-Process $setup -ArgumentList $options -Wait -PassThru
+          if ($installing.ExitCode) { Get-Content install.log -Tail 40; exit $installing.ExitCode }
+          tar -cf program.tar -C program .
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v7
+        with:
+          name: program
+          path: program.tar
+          retention-days: 1
+          compression-level: 1
+
+  mac:
+    name: Make the Mac version and add it
+    needs: [release, program]
+    if: ${{ !cancelled() && needs.release.outputs.needed == 'true' }}
+    runs-on: macos-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write # to add files to the release
+    concurrency: # one at a time for a release: a run started without a tag isn't in the same group above
+      group: adding-to-${{ needs.release.outputs.tag }}
+      cancel-in-progress: false
+    env:
+      TAG: ${{ needs.release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: program
+          path: windows
+      - name: The program that was installed, or else the installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f windows/program.tar ] && mkdir program && tar -xf windows/program.tar -C program && [ -d program/_internal ]; then
+            echo "RELEASE=program" >> "$GITHUB_ENV"
+          else
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "*.exe" --dir installer
+            set -- installer/*.exe
+            echo "RELEASE=$1" >> "$GITHUB_ENV"
+          fi
+      - name: Make it and try it
+        run: |
+          python3 -m venv "$RUNNER_TEMP/uv"
+          "$RUNNER_TEMP/uv/bin/pip" install --quiet uv==0.14.0
+          UV="$RUNNER_TEMP/uv/bin/uv" python3 mac/build.py "$RELEASE" --out dist --work "$RUNNER_TEMP/build"
+      - name: The Mac version before it
+        if: ${{ !inputs.untested }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          before=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq "
+            (.[] | select(.tag_name == \"$TAG\") | .published_at) as \$at
+            | [.[] | select(.published_at != null and .published_at < \$at and any(.assets[]; .name == \"macos.json\"))]
+            | max_by(.published_at) | .tag_name // empty")
+          if [ -z "$before" ]; then
+            echo "There is no Mac version before it."
+          else
+            gh release download "$before" --repo "$GITHUB_REPOSITORY" --pattern "*-mac.zip" --dir before
+          fi
+      - name: Have it update itself, and the Mac version before it update itself to it
+        if: ${{ !inputs.untested }}
+        run: |
+          python3 mac/try_update.py dist/*.zip
+          if [ -d before ]; then python3 mac/try_update.py before/*.zip dist/*.zip; fi
+      - name: Add it to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AGAIN: ${{ inputs.again }}
+        run: |
+          if [ "$AGAIN" != true ] && python3 mac/publish.py "$TAG" --there; then
+            echo "Another run added it meanwhile, and Macs may have it already: it stays."
+          else
+            python3 mac/publish.py "$TAG" dist
+          fi
