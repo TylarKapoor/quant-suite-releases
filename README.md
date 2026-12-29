@@ -24,8 +24,9 @@ Settings in one click. (The `.zip` files are what a Mac updates itself from; the
 
 Every release is built and published on Windows. When one appears here, [Mac version](.github/workflows/mac.yml) takes the app
 out of its installer, puts it together for a Mac, tries it, has the Mac version before it update itself to it, and adds it to
-the same release a few minutes later. Until then an installed Mac says that the version isn't ready for macOS yet, and goes on
-looking for it.
+the same release a few minutes later. When GitHub has no Mac free, which happens, it is
+[tried again](.github/workflows/mac-again.yml) for ten hours or more. Until then an installed Mac says that the version isn't
+ready for macOS yet, and goes on looking for it.
 
 `python3 mac/build.py Quant-Suite-Setup-<version>.exe` does the same on any Apple silicon Mac that has
 [uv](https://docs.astral.sh/uv/).

@@ -1,0 +1,105 @@
+# Now and then GitHub has no Mac free. It gives up after a quarter of an hour, and the release would stay without its Mac
+# version. This has such a run tried again, up to 40 tries in all: ten hours or more. Anything else that goes wrong is tried
+# once more after ten minutes: often the trouble was GitHub's, or that of a server something comes from. A run that somebody
+# cancelled is left alone. If it gives up, its own run fails and says why.
+name: Mac version, again
+run-name: ${{ github.event.workflow_run.display_title }}, after try ${{ github.event.workflow_run.run_attempt }}
+
+on:
+  workflow_run:
+    workflows: [Mac version]
+    types: [completed] # each try of a run, not only the first
+
+permissions: {}
+
+jobs:
+  again:
+    name: Try again
+    # Only for this repository's own runs: a pull request from a copy of it can bring a workflow of the same name.
+    if: github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 120 # nearly always one, or eleven. It has patience when GitHub itself is in trouble
+    permissions:
+      actions: write # to start a run again
+      checks: read # to see why a job was cancelled
+    steps:
+      - name: Start what failed again, unless it is no use
+        shell: python3 -u {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.event.workflow_run.id }}
+          TRY: ${{ github.event.workflow_run.run_attempt }}
+          END: ${{ github.event.workflow_run.conclusion }}
+          PAGE: ${{ github.event.workflow_run.html_url }}
+        run: |
+          import json, os, subprocess, sys, time
+
+          MOST = 40  # tries of one run. GitHub allows 51
+          RUN, TRY = f"actions/runs/{os.environ['RUN']}", int(os.environ["TRY"])
+
+
+          def ask(path, *options, waits=(0, 5, 30, 120)):
+              """What GitHub answers, or None if it doesn't."""
+              for wait in waits:
+                  time.sleep(wait)
+                  cmd = ["gh", "api", f"repos/{os.environ['REPO']}/{path}", *options]
+                  try:
+                      r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                      if r.returncode == 0:
+                          return json.loads(r.stdout)
+                      print(r.stderr.strip())
+                  except (subprocess.TimeoutExpired, ValueError) as exc:  # no answer, or nothing that is one
+                      print(exc)
+              return None
+
+
+          def ended(n, run):
+              """How a try ended whose run GitHub calls this: "made", "no computer", "stopped", "failed" or "not known"."""
+              found = ask(f"{RUN}/attempts/{n}/jobs")
+              if found is None:
+                  return "not known"
+              jobs = [j for j in found["jobs"] if j["name"] != "Install it on Windows"]  # the Mac version can do without it
+              if any(j["name"] == "Make the Mac version and add it" and j["conclusion"] == "success" for j in jobs):
+                  return "made"
+              wrong = [j for j in jobs if j["conclusion"] not in ("success", "skipped")]
+              nowhere = not any(j.get("runner_id") for j in wrong)
+              if run != "cancelled":
+                  return "no computer" if wrong and nowhere else "failed"
+              # GitHub says "cancelled" for what somebody stopped, and also for what took too long or lost its computer. Only the
+              # notes at the job tell these apart. A run that was stopped or replaced while it waited has no jobs at all.
+              notes = " ".join(note["message"] or "" for j in wrong for note in ask(f"check-runs/{j['id']}/annotations") or [])
+              if nowhere or "The run was canceled" in notes or "higher priority waiting request" in notes:
+                  return "stopped"
+              return "failed" if notes else "not known"
+
+
+          def give_up(why):
+              print(f"::error title=No Mac version yet::{why} It isn't tried again by itself. What happened: {os.environ['PAGE']} "
+                    "To make it after all: Actions, Mac version, Run workflow, with the release's tag.")
+              sys.exit(1)
+
+
+          now, before = ended(TRY, os.environ["END"]), "none"
+          if TRY > 1:
+              before = ended(TRY - 1, (ask(f"{RUN}/attempts/{TRY - 1}") or {}).get("conclusion"))
+          print(f"Try {TRY}: {now}. The one before it: {before}.")
+          if now in ("made", "stopped"):
+              sys.exit()
+          if now == "not known" and os.environ["END"] == "cancelled":
+              give_up("It was cancelled, and GitHub doesn't say why.")
+          if now == before == "failed":
+              give_up("It went wrong twice in a row.")
+          if TRY >= MOST:
+              give_up(f"It didn't work in {TRY} tries.")
+          if now == "failed":
+              time.sleep(600)
+          for wait in (0, 10, 20, 30, 60, 120, 240, 480, 960, 1680, 10):  # an hour in all
+              time.sleep(wait)
+              newest = ask(RUN, waits=[0])
+              if newest and newest["run_attempt"] > TRY:
+                  print(f"Try {newest['run_attempt']} has begun.")
+                  sys.exit()
+              if newest:  # never without knowing which is the newest
+                  ask(f"{RUN}/rerun-failed-jobs", "--method", "POST", waits=[0])
+          give_up("GitHub didn't start it again when asked.")
